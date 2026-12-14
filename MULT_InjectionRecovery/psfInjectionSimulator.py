@@ -36,21 +36,23 @@ from matplotlib.container import ErrorbarContainer
 from concurrent.futures import ProcessPoolExecutor
 import spaceKLIP
 
-from psfInjectionUtils import process_single_file, create_directories, load_psf_model
-from recoverInjectedLightCurve import run_analysis
-from psfInjectionVisualization import save_variability_visualization, save_chisq_by_pa_visualization
-
 import tracemalloc
 tracemalloc.start()
 
 # Import configuration and utilities
 FILTER_NAME = "F410M"
+os.environ['FILTER_NAME'] = FILTER_NAME
+
 if FILTER_NAME == 'F210M':
-    import BetaPic.MULT_InjectionRecovery.psfInjectionConfig_F210M as config
+    import psfInjectionConfig_F210M as config
 elif FILTER_NAME == 'F410M':
-    import BetaPic.MULT_InjectionRecovery.psfInjectionConfig_F410M as config
+    import psfInjectionConfig_F410M as config
 else:
     raise ValueError("JWST_FILTER must be F210M or F410M")
+
+from psfInjectionUtils import process_single_file, create_directories, load_psf_model
+from recoverInjectedLightCurve import run_analysis
+from psfInjectionVisualization import save_variability_visualization, save_chisq_by_pa_visualization
 
 # Get filepaths from config
 PSF_FILENAME = config.PSF_FILENAME
@@ -158,6 +160,7 @@ def create_processing_config(sep, flux, pa, amp):
     dxy = config.DXY
     dxy_multiplier = config.DXY_MULTIPLIER
     phase = np.random.default_rng(int(flux * pa)).uniform(-np.pi, np.pi)
+    #phase = np.random.uniform(-np.pi, np.pi)
     n_comparison = config.N_COMPARISON
     
     # Create run label
