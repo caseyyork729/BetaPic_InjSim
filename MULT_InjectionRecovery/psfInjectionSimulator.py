@@ -40,7 +40,7 @@ import tracemalloc
 tracemalloc.start()
 
 # Import configuration and utilities
-FILTER_NAME = "F410M"
+FILTER_NAME = "F210M"
 os.environ['FILTER_NAME'] = FILTER_NAME
 
 if FILTER_NAME == 'F210M':
@@ -52,7 +52,7 @@ else:
 
 from psfInjectionUtils import process_single_file, create_directories, load_psf_model
 from recoverInjectedLightCurve import run_analysis
-from psfInjectionVisualization import save_variability_visualization, save_chisq_by_pa_visualization
+from psfInjectionVisualization import save_variability_visualization, plot_checkpoint
 
 # Get filepaths from config
 PSF_FILENAME = config.PSF_FILENAME
@@ -159,8 +159,7 @@ def create_processing_config(sep, flux, pa, amp):
     period = config.FLUX_PERIOD
     dxy = config.DXY
     dxy_multiplier = config.DXY_MULTIPLIER
-    phase = np.random.default_rng(int(flux * pa)).uniform(-np.pi, np.pi)
-    #phase = np.random.uniform(-np.pi, np.pi)
+    phase = np.random.uniform(-np.pi, np.pi)
     n_comparison = config.N_COMPARISON
     
     # Create run label
@@ -763,6 +762,18 @@ def cleanup(after_process, after_analysis):
                     
     plt.close("all")
     gc.collect()
+    
+def delete_aligned_data(run_dir):
+    aligned_dir = Path(run_dir) / "aligned"
+
+    if not aligned_dir.exists():
+        return
+
+    print()
+    print(f"RECLAIMING DISK SPACE: {aligned_dir}")
+
+    shutil.rmtree(aligned_dir)
+    print("    Aligned FITS data deleted.")
 
 def find_limiting_variability(
     science_files,
@@ -949,8 +960,37 @@ def find_limiting_variability(
             std_all[i] = np.std(lc)
             
             # Save injected variability lightcurve
-            save_variability_visualization(run_config["output_data_root"], 
-                                           sep, flux, amplitude, pa)
+            save_variability_visualization(
+                run_config["output_data_root"],
+                sep,
+                flux,
+                amplitude,
+                pa,
+            )
+
+            # Verify required lightcurve and visualization products exist
+            viz_dir = (
+                Path(DATA_ROOT)
+                / "MULT_VizPlots"
+                / f"Sep_{int(sep)}_Flux_{int(flux)}"
+            )
+
+            viz_file = (
+                viz_dir
+                / f"VAR_{amplitude * 100:.4f}_PA_{int(pa)}.png"
+            )
+
+            if (
+                roll0_file.exists()
+                and roll1_file.exists()
+                and viz_file.exists()
+            ):
+                delete_aligned_data(run_dir)
+
+            else:
+                print()
+                print("WARNING: Keeping aligned data.")
+                print("    Required lightcurve or visualization files are missing.")
             print(
                 f"A={amplitude:.6f} - "
                 f"Completed angle "
@@ -1073,35 +1113,15 @@ def find_limiting_variability(
         threshold,
         sep,
         flux,
-        pas):
-        
-        print()
-        pa_finalized = np.zeros(len(pas), dtype=bool)
-        
-        # Iterate through PAs
-        for i, pa in enumerate(pas):
-            pa_finalized[i] = is_finalized(sep, flux, pa, iteration_history)
-            if not pa_finalized[i]:
-                print(f"PA = {pa} is not FINALIZED")
-        
-        # Save finalized checkpoint if all PAs finished
-        if np.all(pa_finalized):
-            print()
-            print("-" * 70)
-            print(f"Saving FINALIZED checkpoint: {checkpoint_file.name}")
-            print("-" * 70)
-            print()
-            status = "FINALIZED"
-            
-        # Save active checkpoint if not all PAs finished
-        else:
-            print()
-            print("-" * 70)
-            print(f"Saving ACTIVE checkpoint: {checkpoint_file.name}")
-            print("-" * 70)
-            status = "ACTIVE"
+        pas,
+        status):
 
-        # Dump checkpoint to pickle
+        print()
+        print("-" * 70)
+        print(f"Saving {status} checkpoint: {checkpoint_file.name}")
+        print("-" * 70)
+        print()
+
         checkpoint = {
             "iteration_history": iteration_history.copy(),
 
@@ -1121,7 +1141,7 @@ def find_limiting_variability(
 
         with open(checkpoint_file, "wb") as f:
             pickle.dump(checkpoint, f)
-
+            
     # START OF FUNCTION
     print()
     print("=" * 70)
@@ -1198,6 +1218,7 @@ def find_limiting_variability(
     
     # Return finalized run
     if finalized_checkpoint is not None:
+        plot_checkpoint(checkpoint_file)
         return finalized_checkpoint
 
     # Continue active run
@@ -1346,7 +1367,8 @@ def find_limiting_variability(
                     threshold=threshold,
                     sep=sep,
                     flux=flux,
-                    pas=pas)
+                    pas=pas,
+                    status="ACTIVE")
                 break
 
             # Take midpoint and evaluate chi square
@@ -1392,7 +1414,8 @@ def find_limiting_variability(
                 threshold=threshold,
                 sep=sep,
                 flux=flux,
-                pas=pas)
+                pas=pas,
+                status="ACTIVE")
 
     # Final result
     total_elapsed = (time.time() - start_time)
@@ -1413,6 +1436,7 @@ def find_limiting_variability(
     print("=" * 70)
 
     # Iterate through PAs
+    pa_finalized = []
     for pa in pas:
         final_template = create_processing_config(
             sep,
@@ -1429,6 +1453,7 @@ def find_limiting_variability(
             print()
             print("Found FINALIZED run:")
             print(f"    {finalized.name}")
+            pa_finalized.append(True)
         
         # If no FINALIZED, find ACTIVE run and finalize it
         else:
@@ -1442,11 +1467,37 @@ def find_limiting_variability(
                 print(f"    {final_active.name}")
 
                 set_status(final_active, "FINALIZED")
+                
+                finalized = find_existing_run(
+                    final_template,
+                    status="FINALIZED")
+
+                pa_finalized.append(finalized is not None)
 
             else:
                 print()
                 print("WARNING: Could not find ACTIVE run for final amplitude")
-        
+                pa_finalized.append(False)
+                
+    # Save checkpoint
+    status = "FINALIZED" if np.all(pa_finalized) else "ACTIVE"
+
+    save_checkpoint(
+        checkpoint_file,
+        iteration_history=iteration_history,
+        amp_min=amp_min,
+        stat_min=stat_min,
+        amp_max=amp_max,
+        stat_max=stat_max,
+        threshold=threshold,
+        sep=sep,
+        flux=flux,
+        pas=pas,
+        status=status)
+    
+    if status == "FINALIZED":
+        plot_checkpoint(checkpoint_file)
+    
     # Create final config with flag PA = 999
     final_config = create_processing_config(
         sep,
@@ -1475,292 +1526,65 @@ def find_limiting_variability(
     }
     return result
 
-def plot_iterations(result):
-    # Unpack values from result
-    sep = result["separation"]
-    flux = result["flux"]
-    iteration_history = result["iteration_history"]
-    threshold = result["threshold"]
-    amp_min = result["amp_min"]
-    amp_max = result["amp_max"]
-    
-    # Plot chi2 statistic vs iteration
-    chi2_iteration_path = CHI2_PLOT_DIR / f"chi2_vs_iteration_Sep_{int(sep)}_Flux_{int(flux)}.png"
-    print()
-
-    if chi2_iteration_path.exists():
-        print(f"χ² VS ITERATION PLOT ALREADY EXISTS: {chi2_iteration_path.name}")
-
-    else:
-        print("PLOTTING χ² STATISTIC VS ITERATION")
-
-        iterations = np.array([x["iteration"] for x in iteration_history])
-        stats = np.array([x["stat"] for x in iteration_history])
-        fig, ax = plt.subplots(figsize=(8, 5))
-
-        # Plot
-        ax.plot(
-            iterations,
-            stats,
-            marker="o",
-            markersize=5,
-            linewidth=1.8,
-            label=r"PA-averaged reduced $\chi^2$")
-
-        ax.axhline(
-            threshold,
-            linestyle="--",
-            linewidth=1.5,
-            label=rf"5$\sigma$ threshold = {threshold:.3f}")
-
-        ax.scatter(
-            iterations[-1],
-            stats[-1],
-            s=60,
-            zorder=5,
-            label=rf"Final: $\chi^2_\nu$ = {stats[-1]:.3f}")
-
-        # Formatting
-        ax.set_xlabel("Iteration", fontsize=12)
-        ax.set_ylabel(r"Reduced $\chi^2$", fontsize=12)
-        ax.set_title(f"Variability Search: Separation = {sep} mas, Flux = {flux:g}",
-                     fontsize=13,
-                     pad=10)
-
-        ax.set_xticks(iterations)
-
-        y_min = min(stats.min(), threshold)
-        y_max = max(stats.max(), threshold)
-
-        if np.isclose(y_min, y_max):
-            y_min -= 0.1
-            y_max += 0.1
-
-        padding = 0.08 * (y_max - y_min)
-
-        ax.set_ylim(
-            max(0, y_min - padding),
-            y_max + padding)
-
-        ax.grid(
-            True,
-            which="major",
-            linestyle=":",
-            linewidth=0.8,
-            alpha=0.6)
-
-        ax.legend(
-            loc="best",
-            frameon=True)
-
-        fig.tight_layout()
-
-        chi2_iteration_path.parent.mkdir(
-            parents=True,
-            exist_ok=True)
-
-        fig.savefig(
-            chi2_iteration_path,
-            dpi=200,
-            bbox_inches="tight")
-
-        plt.close(fig)
-        print(f"SAVED ITERATION PLOT: {chi2_iteration_path}")
-
-    # Plot chi2 statistic vs amplitude
-    chi2_amplitude_path = CHI2_PLOT_DIR / f"chi2_vs_amplitude_Sep_{int(sep)}_Flux_{int(flux)}.png"
-
-    if chi2_amplitude_path.exists():
-        print(f"χ² VS AMPLITUDE PLOT ALREADY EXISTS: {chi2_amplitude_path.name}")
-
-    else:
-        print("PLOTTING χ² STATISTIC VS AMPLITUDE")
-
-        # Get values from iteration history
-        amplitudes = np.array([x["amplitude"] for x in iteration_history])
-        stats = np.array([x["stat"] for x in iteration_history])
-
-        order = np.argsort(amplitudes)
-        amplitudes = np.flip(amplitudes[order])
-        stats = np.flip(stats[order])
-
-        fig, ax = plt.subplots(figsize=(8, 5))
-
-        # Plot
-        ax.plot(
-            amplitudes,
-            stats,
-            marker="o",
-            markersize=5,
-            linewidth=1.8,
-            label=r"PA-averaged reduced $\chi^2$")
-
-        ax.axhline(
-            threshold,
-            linestyle="--",
-            linewidth=1.5,
-            label=rf"5$\sigma$ threshold = {threshold:.3f}")
-
-        ax.axvline(
-            amp_max,
-            linestyle=":",
-            linewidth=1.5,
-            label=f"Limiting amplitude = {amp_max:.6f}")
-
-        # Formatting
-        ax.axvspan(
-            amp_min,
-            amp_max,
-            alpha=0.15,
-            label=(f"Final bracket = [{amp_min:.6f}, {amp_max:.6f}]"))
-
-        ax.set_xlabel("Variability amplitude", fontsize=12)
-        ax.set_ylabel(r"Reduced $\chi^2$", fontsize=12)
-        ax.set_title(f"Variability Search: Separation = {sep} mas, Flux = {flux:g}",
-                     fontsize=13,
-                     pad=10)
-
-        ax.ticklabel_format(
-            axis="x",
-            style="plain",
-            useOffset=False)
-
-        x_min = min(amplitudes.min(), amp_min)
-        x_max = max(amplitudes.max(), amp_max)
-
-        if np.isclose(x_min, x_max):
-            x_min -= 1
-            x_max += 1
-
-        x_padding = 0.05 * (x_max - x_min)
-
-        ax.set_xlim(x_min - x_padding, x_max + x_padding)
-        y_min = min(stats.min(), threshold)
-        y_max = max(stats.max(), threshold)
-
-        if np.isclose(y_min, y_max):
-            y_min -= 0.1
-            y_max += 0.1
-
-        y_padding = 0.08 * (y_max - y_min)
-
-        ax.set_ylim(
-            max(0, y_min - y_padding),
-            y_max + y_padding)
-
-        ax.grid(
-            True,
-            which="major",
-            linestyle=":",
-            linewidth=0.8,
-            alpha=0.6)
-
-        ax.legend(loc="best", frameon=True)
-        fig.tight_layout()
-
-        chi2_amplitude_path.parent.mkdir(
-            parents=True,
-            exist_ok=True)
-
-        fig.savefig(
-            chi2_amplitude_path,
-            dpi=200,
-            bbox_inches="tight")
-
-        plt.close(fig)
-        print(f"SAVED AMPLITUDE PLOT: {chi2_amplitude_path}")
-
 def delete_superseded(result, delete):
-    # Unpack from results
-    amp_min = round(float(result["amp_min"])*100, 4)
-    amp_max = round(float(result["amp_max"])*100, 4)
-    sep = result["separation"]
-    flux = result["flux"]
-    pas = result["PAs"]
-    
+    sep = float(result["separation"])
+    flux = float(result["flux"])
+    pas = [float(pa) for pa in result["PAs"]]
+
     if not delete:
         print("=" * 70)
-        print("SKIPPING DELETION OF OLD SUPERSEDED RUNS")
+        print("SKIPPING ALIGNED DATA CLEANUP")
         print("=" * 70)
         return
-        
-    # Clean superseded runs
-    print()
-    print("=" * 70)
-    print("CLEANING SUPERSEDED RUNS")
-    print("=" * 70)
 
     print()
-    print("Final bracket amplitudes:")
-    print(f"    {amp_min:.4f}")
-    print(f"    {amp_max:.4f}")
-    print()
-    
-    current_pas = [float(pa) for pa in pas]
-    
-    # Get and parse directories
+    print("=" * 70)
+    print("CLEANING ALIGNED DATA FROM ALL SIMULATION RUNS")
+    print("=" * 70)
+
+    deleted_count = 0
+
     for directory in Path(SIMDATA_ROOT).iterdir():
         if not directory.is_dir():
             continue
-        
+
         values = parse_run_label(directory.name)
         if values is None:
             continue
-        directory_amplitude = float(values["variability"])
 
-        same_family = False
-
-        for pa in current_pas:
-            target = {
-                "sep": float(sep),
-                "flux": float(flux),
-                "pa": pa,
-                "variability": 0.0, # ignored
-            }
-
-            if same_run_identity(
+        # Match separation, flux, and PA, regardless of amplitude/status
+        same_family = any(
+            same_run_identity(
                 values,
-                target,
+                {
+                    "sep": sep,
+                    "flux": flux,
+                    "pa": pa,
+                    "variability": 0.0,
+                },
                 consider_amp=False,
-            ):
-                same_family = True
-                break
+            )
+            for pa in pas
+        )
 
         if not same_family:
             continue
-        
-        # Lower bound
-        if np.isclose(
-            directory_amplitude,
-            amp_min,
-            rtol=0,
-            atol=1e-8,
-        ):
-            print(f"Keeping lower: {directory.name}")
+
+        aligned_dir = directory / "aligned"
+
+        if not aligned_dir.exists():
             continue
 
-        # Upper bound
-        if np.isclose(
-            directory_amplitude,
-            amp_max,
-            rtol=0,
-            atol=1e-8,
-        ):
-            print(f"Keeping upper: {directory.name}")
-            continue
-            
-        # SUPERSEDED flag
-        if not (directory / "SUPERSEDED").exists():
-            continue
+        print(f"DELETING ALIGNED: {directory.name}/aligned")
 
-        print(f"DELETING:    {directory.name}")
-        shutil.rmtree(directory)
+        shutil.rmtree(aligned_dir)
+        deleted_count += 1
 
     print()
+    print(f"Deleted {deleted_count} aligned directories.")
     print("-" * 70)
-    print("SUPERSEDED DIRECTORY CLEANUP COMPLETE")
-    print("-" * 70)
-
+    
+    
 def main():
     print("Starting PSF injection simulation...")
     print()
@@ -1811,11 +1635,7 @@ def main():
             start_time = time.time()
             result = find_limiting_variability(science_files, start_time, threshold, complete,
                                                sep, flux, pas, psf_model, tol)
-            
-            # Save visualization plots
-            plot_iterations(result)
-            save_chisq_by_pa_visualization(result)
-            
+
             # Delete old superseded amplitudes
             delete_superseded(result, config.DELETE_SUPERSEDED)
             
